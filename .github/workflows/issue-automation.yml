@@ -1,0 +1,128 @@
+name: Issue Management Automation
+
+on:
+  issues:
+    types: [opened, labeled]
+
+jobs:
+  issue-triage:
+    runs-on: ubuntu-latest
+    outputs:
+      issue-number: ${{ steps.set-output.outputs.issue-number }}
+    steps:
+      - name: Set issue number output
+        id: set-output
+        run: echo "::set-output name=issue-number::${{ github.event.issue.number }}"
+      - name: Triage Issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const {owner, repo} = context.repo;
+            const issueNumber = issue.number;
+            const title = issue.title.toLowerCase();
+            const body = (issue.body || '').toLowerCase();
+            const labelsToAdd = [];
+            // Category labels
+            if (title.includes('bug')) labelsToAdd.push('bug');
+            if (title.includes('epic')) labelsToAdd.push('epic');
+            if (title.includes('maintenance')) labelsToAdd.push('maintenance');
+            // Priorities (determine highest)
+            const priorityMap = [
+              {keywords: ['critical','urgent','production','outage'], label: 'priority-critical'},
+              {keywords: ['important','high','blocking'], label: 'priority-high'},
+              {keywords: ['medium','normal'], label: 'priority-medium'},
+              {keywords: ['low','nice-to-have','minor'], label: 'priority-low'}
+            ];
+            let priorityLabel = 'priority-medium'; // default
+            for (const entry of priorityMap) {
+              const found = entry.keywords.some(k => title.includes(k) || body.includes(k));
+              if (found) { priorityLabel = entry.label; break; }
+            }
+            labelsToAdd.push(priorityLabel);
+            // always add needs-triage
+            labelsToAdd.push('needs-triage');
+            await github.rest.issues.addLabels({owner, repo, issue_number: issueNumber, labels: labelsToAdd});
+
+  task-breakdown:
+    needs: issue-triage
+    runs-on: ubuntu-latest
+    if: contains(github.event.issue.labels.*.name, 'epic') || (github.event.issue.title && github.event.issue.title.toLowerCase().includes('epic'))
+    steps:
+      - name: Create Sub‑issues and Update Parent
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const {owner, repo} = context.repo;
+            const parentNumber = issue.number;
+            const taskNames = [
+              'Requirements Analysis',
+              'Design and Architecture',
+              'Implementation',
+              'Testing and Documentation'
+            ];
+            const subIssueNumbers = [];
+            for (let i = 0; i < taskNames.length; i++) {
+              const title = `[SUBTASK] ${issue.title} - Task ${i+1}: ${taskNames[i]}`;
+              const body = `Related to #${parentNumber}`;
+              const resp = await github.rest.issues.create({owner, repo, title, body, labels: ['enhancement','needs-review']});
+              subIssueNumbers.push(resp.data.number);
+            }
+            // Build checklist
+            let checklist = '## Epic Tasks\n\n';
+            subIssueNumbers.forEach((num, idx) => {
+              checklist += `- [ ] #${num} - Task ${idx+1}: ${taskNames[idx]}\n`;
+            });
+            // Update parent body (append or replace existing checklist)
+            const parent = await github.rest.issues.get({owner, repo, issue_number: parentNumber});
+            const newBody = (parent.data.body || '') + '\n' + checklist;
+            await github.rest.issues.update({owner, repo, issue_number: parentNumber, body: newBody});
+
+  auto-response:
+    needs: task-breakdown
+    runs-on: ubuntu-latest
+    steps:
+      - name: Respond to Issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const {owner, repo} = context.repo;
+            const issueNumber = issue.number;
+            const author = issue.user.login;
+            const title = issue.title.toLowerCase();
+            const body = (issue.body || '').toLowerCase();
+            // Determine if first-time contributor (excluding bot issues)
+            const issues = await github.rest.issues.listForRepo({owner, repo, creator: author, state: 'all', per_page: 100});
+            const prior = issues.data.filter(i => i.user.type !== 'Bot' && i.number !== issueNumber);
+            if (prior.length === 0) {
+              await github.rest.issues.addLabels({owner, repo, issue_number: issueNumber, labels: ['first-time-contributor']});
+            }
+            // Add comment based on category
+            let comment = '';
+            if (title.includes('bug')) {
+              comment = 'Thank you for reporting a bug. Please see the Bug Report Guidelines.';
+            } else if (title.includes('epic')) {
+              comment = 'Thank you for the epic. Please review the Feature Request Process.';
+            } else if (title.includes('maintenance')) {
+              comment = 'Thank you for the maintenance task. Please see the Maintenance Guidelines.';
+            }
+            if (comment) {
+              await github.rest.issues.createComment({owner, repo, issue_number: issueNumber, body: comment});
+            }
+            // Set milestone for high/critical priority
+            const priority = issue.labels.find(l => l.name.startsWith('priority-'))?.name;
+            if (priority === 'priority-high' || priority === 'priority-critical') {
+              // Find milestone named v1.0.0
+              const milestones = await github.rest.issues.listMilestones({owner, repo, state: 'open'});
+              const ms = milestones.data.find(m => m.title === 'v1.0.0');
+              if (ms) {
+                await github.rest.issues.update({owner, repo, issue_number: issueNumber, milestone: ms.number});
+              }
+            }
+            // Replace needs-triage with needs-review
+            const currentLabels = issue.labels.map(l => l.name);
+            const newLabels = currentLabels.filter(l => l !== 'needs-triage');
+            newLabels.push('needs-review');
+            await github.rest.issues.setLabels({owner, repo, issue_number: issueNumber, labels: newLabels});
